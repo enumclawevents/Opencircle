@@ -11828,6 +11828,7 @@ return `
         .metrics{ grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .analytics-engagement-metrics{ grid-template-columns: repeat(3, minmax(0, 1fr)); }
         .grid2{ grid-template-columns: 1fr; }
+        .grid2.organizer-chart-grid > .card{ grid-column:1 / -1; }
         .grid4{ grid-template-columns: 1fr; }
         .venue-analytics-grid2{ grid-template-columns: 1fr; }
         .gridMain{ grid-template-columns: 1fr; }
@@ -15274,6 +15275,7 @@ return `
             <div class="chart-wrap" id="eventsChartWrap" style="min-height:96px;">
               <div id="eventsChartSvgHost"${chartEventDays.size ? ` data-event-days="${chartEventDays.size}"` : ""}>${eventsChartSvg}</div>
               <div id="eventsChartData" data-chart="${esc(JSON.stringify(chartSeries))}" hidden></div>
+              ${!selectedEventAnalytics ? '<script defer src="/assets/event-chart-responsive.js"></script>' : ""}
                 <div id="eventsChartTip" class="analytics-chart-tooltip" style="position:absolute; display:none; pointer-events:none;"></div>
             </div>
             ${chartEventDays.size ? `
@@ -21071,7 +21073,7 @@ return `
       const { width, height } = svg.viewBox.baseVal;
       const scaleX = rect.width / width;
       const scaleY = rect.height / height;
-      const x = Number(hit.dataset.pointX) * scaleX;
+      const x = (Number(hit.dataset.pointX) * Number(svg.dataset.mobilePlotScale || 1) + Number(svg.dataset.mobilePlotOffset || 0)) * scaleX;
       const topOffset = host.hasAttribute("data-event-days") ? rect.top - wrap.getBoundingClientRect().top : 0;
       const eventY = Number(hit.dataset.eventY) * scaleY + topOffset;
       const viewY = Number(hit.dataset.viewY) * scaleY + topOffset;
