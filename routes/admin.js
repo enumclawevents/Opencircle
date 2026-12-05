@@ -14396,6 +14396,56 @@ return `
       body.sidebar-collapsed .sidebar-collapse-toggle i{ transform:rotate(180deg); }
       @media (max-width:1100px){ .sidebar-collapse-toggle{ display:none; } body.sidebar-collapsed .sidebar{ width:220px; padding:5px 18px 18px; } }
 
+      .sidebar-account-menu{ display:none; }
+      @media (max-width:1100px){
+        .sidebar, body.sidebar-collapsed .sidebar{
+          bottom:auto;
+          height:100vh;
+          height:100svh;
+          height:100dvh;
+          padding-top:max(16px, env(safe-area-inset-top));
+          padding-bottom:max(14px, env(safe-area-inset-bottom));
+          overflow:hidden;
+        }
+        .sidebar .sb-brand{ flex:none; position:relative; z-index:10; }
+        .sidebar .sb-city-wrap{ min-width:0; }
+        .sidebar .sb-city-menu{
+          max-height:60vh;
+          max-height:calc(60dvh - env(safe-area-inset-bottom));
+          overflow-y:auto;
+          overscroll-behavior:contain;
+        }
+        .sidebar > .nav{
+          flex:0 1 auto;
+          min-height:0;
+          align-content:start;
+          overflow-y:auto;
+          overflow-x:hidden;
+          overscroll-behavior:contain;
+        }
+        .sidebar .sb-bottom{ display:none !important; }
+        .sidebar-account-menu{
+          display:block;
+          position:static;
+          flex:0 0 40px;
+          width:40px;
+          height:40px;
+        }
+        .sidebar-account-menu .header-account-trigger{
+          background:rgba(255,255,255,.035);
+          color:var(--sidebar-text);
+          border-color:var(--sidebar-line);
+        }
+        .sidebar-account-menu .header-account-dropdown{
+          width:min(220px, 100%);
+          max-height:60vh;
+          max-height:60dvh;
+          overflow-y:auto;
+          overscroll-behavior:contain;
+        }
+        body.theme-dark .sidebar-account-menu .header-account-dropdown{ background:var(--panel); }
+      }
+
       .theme-preference-toggle{ display:inline-flex; align-items:center; justify-content:center; gap:8px; }
       .theme-preference-toggle i{ color:#b7791f; }
 
@@ -14470,6 +14520,18 @@ return `
       .dashboard-custom-range{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; max-width:100%; }
       .dashboard-custom-range[hidden]{ display:none !important; }
       .dashboard-custom-range .ctrl{ flex:1 1 auto; width:auto; min-width:0; max-width:100%; margin:0; padding:8px; font-size:12px; }
+      @media (max-width:1100px){
+        .dashboard-period-row{ justify-content:flex-start; }
+        .dashboard-custom-range{ width:100%; }
+        .dashboard-period-actions{ flex-basis:100%; }
+      }
+      @media (max-width:700px){
+        .dashboard-period-row{ width:100%; flex-direction:column; align-items:stretch; justify-content:flex-start; }
+        .dashboard-custom-range{ width:100%; display:grid; grid-template-columns:minmax(0,1fr); }
+        .dashboard-custom-range .ctrl, .dashboard-custom-range .btn{ width:100%; }
+        .dashboard-period-actions{ flex:none; width:100%; }
+      }
+
       .dashboard-kpi-grid{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:var(--gap); }
       .dashboard-kpi-card{ display:flex; align-items:flex-end; justify-content:space-between; gap:10px; padding:16px; border:1px solid var(--line); border-radius:var(--radius); background:var(--panel); box-shadow:var(--shadow); color:var(--text) !important; text-decoration:none; transition:border-color .14s ease, background-color .14s ease; }
       .dashboard-kpi-card:hover{ border-color:rgba(15,23,42,.18); background:#f8fafc; }
@@ -14665,6 +14727,15 @@ return `
                     <span id="sbCityLabel">${esc(selectedAdminLabel)}</span>
                   </div>
                 `}
+              </div>
+            </div>
+            <div class="header-account-menu sidebar-account-menu" data-account-menu>
+              <button type="button" class="header-icon-btn header-account-trigger" data-account-trigger aria-label="Account actions" aria-expanded="false" aria-controls="sidebarAccountActions">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg>
+              </button>
+              <div class="header-account-dropdown" id="sidebarAccountActions" data-account-dropdown role="group" aria-label="Account actions">
+                <a class="account-menu-link" href="/admin/preferences"><span>Preferences</span><span class="account-menu-icon" aria-hidden="true">${renderInlineIcon("gear")}</span></a>
+                <a class="account-menu-link" href="/logout"><span>Log out</span><span class="account-menu-icon" aria-hidden="true">${renderInlineIcon("logout")}</span></a>
               </div>
             </div>
           </div>
@@ -19195,18 +19266,35 @@ return `
         var mobile = window.matchMedia("(max-width: 1100px)");
         var content = document.getElementById("admin-content");
 
+        var scrollLock = null;
         function sync(open){
           body.classList.toggle("sidebar-open", !!open);
           toggle.setAttribute("aria-expanded", open ? "true" : "false");
           sidebar.inert = mobile.matches && !open;
           if (content) content.inert = open;
+          if (open && !scrollLock) {
+            scrollLock = { x:window.scrollX, y:window.scrollY, position:body.style.position, top:body.style.top, width:body.style.width };
+            body.style.position = "fixed";
+            body.style.top = -scrollLock.y + "px";
+            body.style.width = "100%";
+          } else if (!open && scrollLock) {
+            var previous = scrollLock; scrollLock = null;
+            body.style.position = previous.position;
+            body.style.top = previous.top;
+            body.style.width = previous.width;
+            window.scrollTo(previous.x, previous.y);
+          }
+          if (!open) sidebar.querySelectorAll('[data-account-menu].is-open').forEach(function(menu){
+            menu.classList.remove('is-open');
+            menu.querySelector('[data-account-trigger]')?.setAttribute('aria-expanded', 'false');
+          });
         }
 
         sync(false);
 
         function closeSidebar(){
           sync(false);
-          toggle.focus();
+          toggle.focus({ preventScroll:true });
         }
 
         toggle.addEventListener("click", function(){
@@ -19226,10 +19314,16 @@ return `
         mobile.addEventListener("change", function(){
           var restoreFocus = mobile.matches && sidebar.contains(document.activeElement);
           sync(false);
-          if (restoreFocus) toggle.focus();
+          if (restoreFocus) toggle.focus({ preventScroll:true });
         });
         document.addEventListener("keydown", function(e){
           if (e.key === "Escape" && !e.defaultPrevented && body.classList.contains("sidebar-open")) closeSidebar();
+          if (e.key === "Tab" && mobile.matches && body.classList.contains("sidebar-open")) {
+            var focusable = Array.from(sidebar.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex="0"]')).filter(function(el){ return el.getClientRects().length && !el.closest('[hidden], [inert]'); });
+            var first = focusable[0], last = focusable[focusable.length - 1];
+            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+            else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+          }
         });
       })();
 
@@ -22098,33 +22192,48 @@ return `
   })();
 
   (function initHeaderAccountMenu(){
-    var menu = document.querySelector('[data-account-menu]');
-    if (!menu) return;
-    var trigger = menu.querySelector('[data-account-trigger]');
-    var dropdown = menu.querySelector('[data-account-dropdown]');
-    if (!trigger || !dropdown) return;
-
-    function setOpen(next){
-      menu.classList.toggle('is-open', !!next);
-      trigger.setAttribute('aria-expanded', next ? 'true' : 'false');
-    }
-
-    trigger.addEventListener('click', function(event){
-      event.preventDefault();
-      event.stopPropagation();
-      setOpen(!menu.classList.contains('is-open'));
-    });
-
-    document.addEventListener('click', function(event){
-      if (!menu.contains(event.target)) setOpen(false);
-    });
-
-    document.addEventListener('keydown', function(event){
-      if (event.key !== 'Escape' || !menu.classList.contains('is-open')) return;
-      if (menu.contains(document.activeElement)) trigger.focus();
-      setOpen(false);
+    document.querySelectorAll('[data-account-menu]').forEach(function(menu){
+      var trigger = menu.querySelector('[data-account-trigger]');
+      var dropdown = menu.querySelector('[data-account-dropdown]');
+      if (!trigger || !dropdown) return;
+      function sizeDropdown(){
+        if (!menu.classList.contains('sidebar-account-menu') || !menu.classList.contains('is-open')) return;
+        var sidebar = menu.closest('.sidebar');
+        var available = sidebar.getBoundingClientRect().bottom - parseFloat(getComputedStyle(sidebar).paddingBottom || 0) - dropdown.getBoundingClientRect().top;
+        dropdown.style.maxHeight = Math.max(0, available) + 'px';
+      }
+      function setOpen(next){
+        menu.classList.toggle('is-open', !!next);
+        trigger.setAttribute('aria-expanded', next ? 'true' : 'false');
+        if (next) sizeDropdown();
+      }
+      window.addEventListener('resize', sizeDropdown);
+      window.visualViewport?.addEventListener('resize', sizeDropdown);
+      trigger.addEventListener('click', function(event){
+        event.preventDefault(); event.stopPropagation();
+        document.querySelectorAll('[data-account-menu]').forEach(function(other){
+          if (other === menu) return;
+          other.classList.remove('is-open');
+          other.querySelector('[data-account-trigger]')?.setAttribute('aria-expanded', 'false');
+        });
+        document.getElementById('sbCityDD')?.classList.remove('is-open');
+        document.getElementById('sbCityBtn')?.setAttribute('aria-expanded', 'false');
+        setOpen(!menu.classList.contains('is-open'));
+      });
+      menu.addEventListener('click', function(event){ if (event.target.closest('a[href]')) setOpen(false); });
+      menu.addEventListener('focusout', function(event){ if (!menu.contains(event.relatedTarget)) setOpen(false); });
+      menu.addEventListener('keydown', function(event){
+        if (event.key === 'Escape' && menu.classList.contains('is-open')) {
+          event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.focus();
+        } else if (event.key === 'ArrowDown' && event.target === trigger) {
+          event.preventDefault(); setOpen(true); dropdown.querySelector('a,button')?.focus();
+        }
+      });
+      document.addEventListener('click', function(event){ if (!menu.contains(event.target)) setOpen(false); });
+      document.addEventListener('keydown', function(event){ if (event.key === 'Escape') setOpen(false); });
     });
   })();
+
 })();</script>
     ${showDashboard || analyticsPeriodHtml ? `<script src="/assets/report-download.js" defer></script>` : ""}
   </body>
