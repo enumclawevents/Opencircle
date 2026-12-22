@@ -185,9 +185,44 @@
 })();
 
 // Save through the authenticated editor's existing form action and handlers.
+function renderDuplicateWarning(list, matches) {
+  const rows = matches.map(match => {
+    const row = document.createElement('li');
+    const title = document.createElement('strong');
+    title.textContent = match.title;
+    row.append(title);
+    const line = message => {
+      const node = document.createElement('div');
+      node.textContent = message;
+      row.append(node);
+    };
+    const occurrence = match.occurrence;
+    const schedule = occurrence && (occurrence.candidateRecurring ? 'Recurring occurrence' : 'Standalone event');
+    line([match.kind, schedule, match.date].filter(Boolean).join(' · '));
+    if (occurrence) line(`Your ${occurrence.submittedRecurring ? 'occurrence' : 'event'} · ${occurrence.submittedDate}`);
+    const { criteria, differences, unavailable } = match.explanation;
+    if (criteria.length) line(criteria.map(item => item.text).join(' · '));
+    if (differences.length) line('Differs in ' + differences.join(', ') + '.');
+    if (unavailable.length) line('Could not compare ' + unavailable.join(', ') + '.');
+    if (/^\/(?:admin\/create-events\?(?:edit|pending)=|events\/)\d+$/.test(match.reviewHref)) {
+      const link = document.createElement('a');
+      link.href = match.reviewHref;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = match.reviewLabel + ' (opens in a new tab)';
+      row.append(link);
+    }
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
 document.querySelectorAll('[data-parent-save-status]').forEach(status => {
   const form = status.closest('form');
   const retry = form.querySelector('[data-parent-save-anyway]');
+  const warning = form.querySelector('[data-event-duplicate-warning]');
+  const matchesList = warning?.querySelector('[data-event-duplicate-matches]');
+  const limitedNotice = warning?.querySelector('[data-event-duplicate-limited]');
   const deleteDraft = form.querySelector('[data-delete-event-draft]');
   const deleteError = form.querySelector('[data-draft-delete-error]');
   const unsaved = form.closest('#create')?.querySelector('[data-event-unsaved]');
@@ -243,10 +278,34 @@ document.querySelectorAll('[data-parent-save-status]').forEach(status => {
     deleteDraft.focus();
     busy = false;
   });
+  let confirmation = null;
+  const confirmationSnapshot = () => JSON.stringify([snapshot(), ...[
+    'lifecycleAction', 'lifecycleReason', 'confirmRecurringLifecycle', 'recurrenceChoice',
+  ].map(name => form.elements.namedItem(name)?.value)]);
+  const clearWarning = () => {
+    confirmation = null;
+    if (warning) warning.hidden = true;
+    retry.hidden = true;
+  };
+  const invalidateChangedWarning = () => {
+    if (confirmation && confirmation.snapshot !== confirmationSnapshot()) clearWarning();
+  };
+  for (const type of ['input', 'change', 'event-editor-change', 'reset']) {
+    form.addEventListener(type, () => queueMicrotask(invalidateChangedWarning));
+  }
   retry.addEventListener('click', () => {
+    if (busy || !confirmation) return;
+    if (confirmation.snapshot !== confirmationSnapshot()) {
+      clearWarning();
+      status.textContent = 'The form changed. Save again to check for possible duplicates.';
+      return;
+    }
     force = true;
-    form.requestSubmit(form.querySelector("[data-event-publish]") || undefined);
-    force = false;
+    try {
+      form.requestSubmit(confirmation.submitter || form.querySelector('[data-event-publish]') || undefined);
+    } finally {
+      force = false;
+    }
   });
   form.addEventListener('submit', async event => {
     if (event.defaultPrevented) return;
@@ -254,7 +313,9 @@ document.querySelectorAll('[data-parent-save-status]').forEach(status => {
     if (busy) return;
     busy = true;
     if (deleteDraft) deleteDraft.disabled = true;
-    retry.hidden = true;
+    const submittedSnapshot = confirmationSnapshot();
+    clearWarning();
+    let navigating = false;
     const savingDraft = ['saveDraft', 'saveChangesDraft'].includes(event.submitter?.name);
     const publishing = /^Publish /.test((event.submitter || form.querySelector('[data-event-publish]'))?.textContent.trim());
     const action = savingDraft ? 'Saving draft' : publishing ? 'Publishing' : 'Saving';
@@ -271,12 +332,26 @@ document.querySelectorAll('[data-parent-save-status]').forEach(status => {
       if (response.redirected && response.ok && new URL(response.url).pathname === '/admin/create-events') {
         if (unsaved) unsaved.hidden = true;
         window.location.assign(response.url);
+        navigating = true;
         return;
       }
       const isJson = response.headers.get('content-type')?.includes('application/json');
       const payload = isJson ? await response.json() : null;
       if (response.status === 409 && Array.isArray(payload?.duplicates)) {
-        status.textContent = `${payload.error} ${payload.duplicates.filter(Boolean).join(', ')}`;
+        if (submittedSnapshot !== confirmationSnapshot()) {
+          status.textContent = 'The form changed. Save again to check for possible duplicates.';
+          return;
+        }
+        confirmation = { snapshot: submittedSnapshot, submitter: event.submitter };
+        if (matchesList && Array.isArray(payload.duplicateDetails)) {
+          renderDuplicateWarning(matchesList, payload.duplicateDetails);
+          if (limitedNotice) limitedNotice.hidden = payload.duplicateCheck?.complete !== false;
+          warning.hidden = false;
+          status.textContent = payload.error;
+          warning.querySelector('h3').focus();
+        } else {
+          status.textContent = `${payload.error} ${payload.duplicates.filter(Boolean).join(', ')}`;
+        }
         retry.hidden = false;
       } else if (!response.redirected && response.status >= 400 && response.status < 500) {
         status.textContent = payload?.error || (await response.text()).slice(0, 400);
@@ -288,8 +363,10 @@ document.querySelectorAll('[data-parent-save-status]').forEach(status => {
       status.textContent = publishing ? 'Publication could not be confirmed. Check your connection and try again.'
         : 'Save could not be confirmed. Check your connection and try again.';
     } finally {
-      busy = false;
-      if (deleteDraft) deleteDraft.disabled = false;
+      if (!navigating) {
+        busy = false;
+        if (deleteDraft) deleteDraft.disabled = false;
+      }
     }
   });
 });

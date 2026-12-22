@@ -3,6 +3,7 @@
 const pageLoadingAssets = require("../lib/page-loading");
 
 const express = require("express");
+const { setImmediate: yieldToRequests } = require("node:timers/promises");
 const { buildReportDownload } = require("../lib/report-download");
 const router = express.Router();
 const CHART_SERIES_STROKE_WIDTH = 2;
@@ -14,7 +15,8 @@ const os = require("os");
 const fs = require("fs");
 const { execSync, execFileSync } = require("child_process");
 const { sendEmail, PASSWORD_RESET_FROM, PASSWORD_RESET_FROM_ADDRESS, PASSWORD_RESET_REPLY_TO } = require("../mailer");
-const { findLikelyEventDuplicates } = require("../lib/event-dedupe");
+const { findLikelyEventDuplicates, hasPotentialDuplicateTitle } = require("../lib/event-dedupe");
+const { findEventOccurrenceDuplicates } = require("../lib/event-dedupe-occurrences");
 const crypto = require("crypto");
 const { appVersion, categories: releaseCategories, filters: releaseFilters, publishCurrentRelease, readReleaseNotes, renderReleaseEntries } = require("../lib/release-notes");
 const {
@@ -2006,26 +2008,78 @@ function buildHiddenAdminFormInputs(payload) {
   return rows.join("");
 }
 
-function buildAdminDuplicateResponse(submitted, matches, originalPayload) {
-  const first = matches[0] || {};
-  const replayInputs = buildHiddenAdminFormInputs({
-    ...(originalPayload || {}),
-    forceDuplicateSave: "1",
-  });
-  const items = (matches || []).slice(0, 8).map((match) => {
-    const href = match.source === "events" && match.id
-      ? `/admin/create-events?edit=${encodeURIComponent(String(match.id))}`
-      : "";
-    const reasons = Array.isArray(match.reasons) ? match.reasons.join(" · ") : "";
+const duplicateCriterionLabels = {
+  "shared-url": "Same ticket or event link",
+  "same-start": "Same start date and time",
+  "near-start": "Starts within 15 minutes",
+  "overlapping-session": "Most of both scheduled time ranges overlap",
+  "title-exact": "Matching title",
+  "title-very-similar": "Very similar title",
+  "title-similar": "Similar title",
+  "title-partial": "Some wording in the title matches",
+  "location-exact": "Matching location",
+  "location-very-similar": "Very similar location",
+  "location-similar": "Similar location",
+  "organizer-exact": "Matching organizer",
+  "organizer-similar": "Very similar organizer",
+  "same-utc-day": "Same calendar date in UTC",
+  "within-2-hours": "Starts within 2 hours",
+  "within-6-hours": "Starts within 6 hours",
+  "within-12-hours": "Starts within 12 hours",
+  "within-24-hours": "Starts within 24 hours",
+  "title-day-bonus": "Matching title and UTC date strengthen this match",
+  "title-location-day-bonus": "Similar title, matching location, and UTC date strengthen this match",
+};
+const duplicateFieldLabels = { title: "title", location: "location", organizer: "organizer", link: "comparable link", start: "start date or time" };
+
+function formatDuplicateDate(value) {
+  const start = DateTime.fromISO(String(value || ""), { zone: DEFAULT_TZ });
+  return start.isValid ? start.toFormat("MMM d, yyyy 'at' h:mm a ZZZZ") : "";
+}
+
+function describeAdminDuplicate(match, role, organizerAccessValues) {
+  const id = encodeURIComponent(String(match.id));
+  const pending = match.source === "pending_events";
+  const canEdit = pending || role !== "organizer" || organizerOwnsEvent(match, organizerAccessValues);
+  const reviewHref = pending ? `/admin/create-events?pending=${id}`
+    : canEdit ? `/admin/create-events?edit=${id}` : `/events/${id}`;
+  const { criteria, triggers, differences, unavailable } = match.explanation;
+  return {
+    title: String(match.title || "Untitled event").slice(0, 300),
+    date: formatDuplicateDate(match.startDateTime),
+    ...(match.occurrenceMatch && { occurrence: {
+      ...match.occurrenceMatch,
+      existingStartDateTime: match.startDateTime,
+      submittedDate: formatDuplicateDate(match.occurrenceMatch.submittedStartDateTime),
+    } }),
+    kind: pending ? "Pending submission" : "Published event",
+    reviewHref,
+    reviewLabel: pending ? "Review submission" : canEdit ? "Review event" : "View public event details",
+    explanation: {
+      criteria: criteria.map(code => ({ code, text: duplicateCriterionLabels[code] })),
+      triggers,
+      differences: differences.map(code => duplicateFieldLabels[code]),
+      unavailable: unavailable.map(code => duplicateFieldLabels[code]),
+    },
+  };
+}
+
+const duplicateLimitedMessage = "Duplicate checking was limited for this event. Some possible matches may not have been found. Please review the schedule.";
+
+function buildAdminDuplicateResponse(matches, originalPayload, complete) {
+  const replayInputs = buildHiddenAdminFormInputs({ ...originalPayload, forceDuplicateSave: "1" });
+  const items = matches.map((match) => {
+    const { criteria, differences, unavailable } = match.explanation;
     return `
-      <div style="border:1px solid rgba(15,23,42,.10); border-radius:12px; background:#fff; padding:14px;">
-        <div style="font-weight:700; font-size:16px; color:#0f172a;">${esc(match.title || "Potential duplicate")}</div>
-        <div style="margin-top:6px; color:#526377;">${esc(match.startDateTime || "")}${match.location ? ` · ${esc(match.location)}` : ""}</div>
-        <div style="margin-top:6px; color:#526377;">Score: ${esc(String(match.score || 0))}</div>
-        ${reasons ? `<div style="margin-top:6px; color:#526377;">${esc(reasons)}</div>` : ""}
-        ${href ? `<div style="margin-top:10px;"><a href="${href}" style="color:#0ea5e9; text-decoration:none; font-weight:700;">Open existing event</a></div>` : ""}
-      </div>
-    `;
+      <li class="match">
+        <strong>${esc(match.title)}</strong>
+        <div>${esc(match.kind)}${match.occurrence ? (match.occurrence.candidateRecurring ? " · Recurring occurrence" : " · Standalone event") : ""}${match.date ? ` · ${esc(match.date)}` : ""}</div>
+        ${match.occurrence ? `<div>Your ${match.occurrence.submittedRecurring ? "occurrence" : "event"} · ${esc(match.occurrence.submittedDate)}</div>` : ""}
+        ${criteria.length ? `<div>${esc(criteria.map(item => item.text).join(" · "))}</div>` : ""}
+        ${differences.length ? `<div>Differs in ${esc(differences.join(", "))}.</div>` : ""}
+        ${unavailable.length ? `<div>Could not compare ${esc(unavailable.join(", "))}.</div>` : ""}
+        <a href="${esc(match.reviewHref)}" target="_blank" rel="noopener noreferrer">${esc(match.reviewLabel)} (opens in a new tab)</a>
+      </li>`;
   }).join("");
 
   return `<!doctype html>
@@ -2038,7 +2092,9 @@ function buildAdminDuplicateResponse(submitted, matches, originalPayload) {
         body{margin:0;background:#edf2f7;color:#0f172a;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial;}
         .wrap{max-width:920px;margin:0 auto;padding:24px;}
         .card{background:#fff;border:1px solid rgba(15,23,42,.10);border-radius:16px;padding:22px;}
-        .matches{display:grid;gap:12px;margin-top:18px;}
+        .matches{display:grid;gap:12px;margin-top:18px;padding:0;list-style:none;}
+        .match{border:1px solid #64748b55;border-radius:12px;padding:14px;overflow-wrap:anywhere;}
+        @media(prefers-color-scheme:dark){body{background:#111827;color:#f1f5f9}.card{background:#1e293b}.note{color:#cbd5e1}.match a{color:#93c5fd}}
         .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;}
         .btn{display:inline-flex;align-items:center;justify-content:center;height:44px;padding:0 16px;border-radius:12px;border:1px solid rgba(15,23,42,.10);background:#fff;color:#0f172a;text-decoration:none;font-weight:700;}
         .btn-primary{background:#00c08b;color:#fff;border-color:#00c08b;}
@@ -2048,10 +2104,10 @@ function buildAdminDuplicateResponse(submitted, matches, originalPayload) {
     <body>
       <div class="wrap">
         <div class="card">
-          <h1 style="margin:0;font-size:30px;line-height:1.1;">Possible duplicate event detected</h1>
-          <p style="margin:12px 0 0;color:#526377;">"${esc(submitted.title || "")}" looks close to an existing event. This save was paused to protect current content.</p>
-          ${first.title ? `<p class="note">Top match: ${esc(first.title)} on ${esc(first.startDateTime || "")}.</p>` : ``}
-          <div class="matches">${items || `<div style="color:#526377;">No detailed matches available.</div>`}</div>
+          <h1>Possible duplicate event</h1>
+          <p>Review the matches before saving.</p>
+          ${complete ? "" : `<p class="note">${esc(duplicateLimitedMessage)}</p>`}
+          <ul class="matches">${items}</ul>
           <div class="actions">
             <a class="btn" href="javascript:history.back()">Go Back</a>
             <form method="POST" action="/admin/events" style="display:inline;">
@@ -2127,9 +2183,10 @@ async function getEventsColumns() {
   }
 }
 
-async function findAdminEventDuplicateMatches({ city, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink, excludeEventId = null, excludePendingId = null }) {
+async function findAdminEventDuplicateMatches({ city, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink, excludeEventId = null, excludePendingId = null, recurrence = null, canReviewCandidate }) {
+  const recurrenceMarker = recurrence ? ", hasRecurrence" : "";
   const activeEvents = await all(
-    `SELECT id, title, startDateTime, endDateTime, location, organizer, ticketUrl, slug
+    `SELECT id, title, startDateTime, endDateTime, location, organizer, ticketUrl, slug, lifecycleState${recurrenceMarker}
        FROM events
       WHERE LOWER(city) = LOWER(?)
         AND COALESCE(archived, 0) = 0
@@ -2140,7 +2197,7 @@ async function findAdminEventDuplicateMatches({ city, title, startDateTime, endD
   );
 
   const pendingEvents = await all(
-    `SELECT id, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink
+    `SELECT id, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink${recurrenceMarker}
        FROM pending_events
       WHERE LOWER(city) = LOWER(?)
         ${excludePendingId ? "AND id <> ?" : ""}
@@ -2149,13 +2206,49 @@ async function findAdminEventDuplicateMatches({ city, title, startDateTime, endD
     excludePendingId ? [city, excludePendingId] : [city]
   );
 
-  return findLikelyEventDuplicates(
-    { city, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink },
-    [
-      ...(activeEvents || []).map((row) => ({ ...row, source: "events" })),
-      ...(pendingEvents || []).map((row) => ({ ...row, source: "pending_events" })),
-    ]
-  );
+  const submitted = { city, title, startDateTime, endDateTime, location, organizer, ticketUrl, eventLink };
+  const candidates = [
+    ...(activeEvents || []).map((row) => ({ ...row, source: "events" })),
+    ...(pendingEvents || []).map((row) => ({ ...row, source: "pending_events" })),
+  ];
+  if (!recurrence) return findLikelyEventDuplicates(submitted, candidates);
+  const eligible = candidates.filter(row => canReviewCandidate(row) && hasPotentialDuplicateTitle(title, row.title));
+  // The first queries retain the existing candidate order and limits without
+  // loading large schedule JSON for unrelated or restricted records.
+  async function loadSchedules(source, columns, scope) {
+    const ids = eligible
+      .filter(row => row.source === source && Number(row.hasRecurrence) === 1)
+      .map(row => row.id);
+    if (!ids.length) return [];
+    return all(
+      `SELECT id, title, startDateTime, endDateTime, location, organizer, ticketUrl, ${columns},
+              hasRecurrence, recurrenceRule, recurrenceDates, recurrenceStartDate, recurrenceUntilDate
+         FROM ${source}
+        WHERE LOWER(city) = LOWER(?) ${scope} AND id IN (${ids.map(() => "?").join(",")})`,
+      [city, ...ids],
+    );
+  }
+
+  const [publishedSchedules, pendingSchedules] = await Promise.all([
+    loadSchedules("events", "slug, lifecycleState", "AND COALESCE(archived, 0) = 0"),
+    loadSchedules("pending_events", "eventLink", ""),
+  ]);
+  const schedules = {
+    events: new Map(publishedSchedules.map(row => [row.id, row])),
+    pending_events: new Map(pendingSchedules.map(row => [row.id, row])),
+  };
+  const withSchedules = eligible.flatMap(candidate => {
+    if (Number(candidate.hasRecurrence) !== 1) return [candidate];
+    const fresh = schedules[candidate.source].get(candidate.id);
+    if (!fresh) return [];
+    const row = { ...fresh, source: candidate.source };
+    return canReviewCandidate(row) ? [row] : [];
+  });
+  return findEventOccurrenceDuplicates({ ...submitted, ...recurrence }, withSchedules, {
+    generateOccurrences,
+    normalizeRowTimes,
+    timezone: DEFAULT_TZ,
+  });
 }
 
 // --- Archive schema (soft-delete best practice) ---
@@ -13132,6 +13225,11 @@ return `
       .event-parent-child-link{ display:inline-block; margin-top:8px; }
 
       .event-form-savebar{ position:static; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:0; padding:18px 0 0; border-top:1px solid var(--line); background:var(--panel); box-shadow:none; }
+      .event-duplicate-warning{ order:0; flex-basis:100%; min-width:0; overflow-wrap:anywhere; }
+      .event-duplicate-warning[hidden]{ display:none; }
+      .event-duplicate-warning h3,.event-duplicate-warning p{ margin:0 0 6px; }
+      .event-duplicate-warning ul{ display:grid; gap:10px; padding:0; margin:0; list-style:none; }
+      .event-duplicate-warning li{ border-top:1px solid var(--line); padding-top:8px; }
       .event-form-savebar .actions{ margin:0 0 0 auto; order:2; justify-content:flex-end; }
       .event-form-savebar [data-parent-save-anyway][hidden]{ display:none; }
       [data-event-unsaved][hidden]{ display:none; }
@@ -16640,6 +16738,7 @@ return `
             ${!editEvent && !fromPending && req.query.eventCreated === "1" ? `
             <div class="mini admin-notice admin-notice--success" role="status" data-event-created>Event published.</div>
             ` : ""}
+            ${req.query.duplicateCheckLimited === "1" ? `<div class="mini admin-notice admin-notice--warning" role="status">${esc(duplicateLimitedMessage)}</div>` : ""}
             <form method="POST" action="/admin/events" enctype="multipart/form-data">
               ${reviewedReport ? `<input type="hidden" name="reviewReport" value="${esc(reviewedReport.id)}" />
                 <input type="hidden" name="reviewWorkspace" value="${esc(selectedAdminWorkspace)}" />
@@ -17585,6 +17684,13 @@ return `
 
               <div class="event-form-savebar">
                 <p class="note" data-parent-save-status role="status"></p>
+                <section class="mini admin-notice admin-notice--warning event-duplicate-warning"
+                  data-event-duplicate-warning aria-labelledby="event-duplicate-heading" hidden>
+                  <h3 id="event-duplicate-heading" tabindex="-1">Possible duplicate event</h3>
+                  <p>Only continue if you’ve checked that this is a separate event.</p>
+                  <p data-event-duplicate-limited hidden>${esc(duplicateLimitedMessage)}</p>
+                  <ul data-event-duplicate-matches></ul>
+                </section>
                 ${eventDraft ? `
                   <button type="button" class="btn btn-danger" data-delete-event-draft="/admin/event-drafts/${esc(eventDraft.id)}/delete"
                     data-after-delete="${esc(buildScopedAdminHref("/admin/existing-events", { city: eventDraft.city, draftDeleted: "1" }))}">Delete Draft</button>
@@ -17599,7 +17705,7 @@ return `
                 </div>
               </div>
               </div>
-              <script defer src="/assets/event-parent-picker.js?v=8"></script>
+              <script defer src="/assets/event-parent-picker.js?v=12"></script>
               <script defer src="/assets/event-field-suggestions.js?v=4"></script>
             </form>
           </div>
@@ -24387,10 +24493,8 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
     );
     if (savingChanges) return await saveEventUnpublishedChanges(req, res, liveEvent, publication, city, additionalOrganizers);
 
-    // If a file was uploaded, prefer it over the URL field.
-    if (req.file && !publishingDraft && !publication) {
-      imageUrl = await persistUploadedImage(req.file, req);
-    }
+    const asynchronousSave = req.get("x-opencircle-event-editor") === "1";
+    const ordinaryUpload = req.file && !publishingDraft && !publication;
 
     // Prefer browser-generated ISO with offset (prevents UTC shift), then
     // normalize through the shared event-input baseline used by public intake.
@@ -24520,72 +24624,6 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
       return res.status(400).send("Repeat-until date cannot be before the first occurrence.");
     }
 
-    const forceDuplicateSave = String(req.body?.forceDuplicateSave || "") === "1";
-    if (!forceDuplicateSave) {
-      const duplicateMatches = await findAdminEventDuplicateMatches({
-        city,
-        title,
-        startDateTime,
-        endDateTime,
-        location,
-        organizer,
-        ticketUrl,
-        eventLink: req.body?.eventLink || "",
-        excludeEventId: id ? Number(id) : null,
-        excludePendingId: pendingId ? parseInt(String(pendingId), 10) : null,
-      });
-      if (duplicateMatches.length) {
-        if (req.get("x-opencircle-event-editor") === "1") {
-          return res.status(409).json({
-            error: "A similar event already exists. Review the match before saving.",
-            duplicates: duplicateMatches.slice(0, 8).map(match => match.title),
-          });
-        }
-        return res.status(409).send(buildAdminDuplicateResponse({
-          title,
-          startDateTime,
-          location,
-        }, duplicateMatches, {
-          ...req.body,
-          id,
-          pendingId,
-          city,
-          title,
-          description,
-          eventDetails,
-          goodToKnow,
-          startDateTime,
-          endDateTime,
-          location,
-          organizer,
-          imageUrl,
-          ticketUrl,
-          ticketLabel: finalTicketLabel,
-          seoTitle: resolveSeoFieldValue(seoTitle, autoSeoFields?.seoTitle),
-          metaDescription: resolveSeoFieldValue(metaDescription, autoSeoFields?.metaDescription),
-          focusKeyphrase: resolveSeoFieldValue(focusKeyphrase, autoSeoFields?.focusKeyphrase),
-          imageAlt: resolveSeoFieldValue(imageAlt, autoSeoFields?.imageAlt),
-          categories: Array.isArray(categories) ? categories : normalizeCategories(categories),
-          featured: featuredFlag ? "1" : "0",
-          eddiesPick: eddiesPickFlag ? "1" : "0",
-          hasRecurrence: hasRec ? "1" : "0",
-          recurrenceType: t,
-          recurrenceInterval,
-          weeklyByDay,
-          monthlyMode,
-          byMonthday,
-          setPos,
-          monthlyByDay,
-          recurrenceStartDate,
-          recurrenceUntilDate,
-          recurrenceDates,
-          multiDayScheduleJson,
-          startDateTimeISO: startDateTime,
-          endDateTimeISO: endDateTime,
-          eventTypeChoice,
-        }));
-      }
-    }
 
     let recurrenceRule = null;
     let recurrenceDatesJson = null;
@@ -24635,15 +24673,27 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
           raw = arr;
         }
 
-        const uniqDates = [];
+        const uniqDates = new Set();
         const items = [];
 
+        let deadline = performance.now() + 8;
+        const normalizeCustomTime = value => {
+          // Offset-bearing ISO values cannot match the helper's offset-free
+          // formats. Use its ISO branch directly for the browser's payload.
+          if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return toLocalISOWithOffset(value) || value;
+          const parsed = DateTime.fromISO(value, { setZone: true });
+          return parsed.isValid ? parsed.toISO({ suppressMilliseconds: true, includeOffset: true }) : value;
+        };
         for (const it of raw) {
+          if (performance.now() >= deadline) {
+            await yieldToRequests();
+            deadline = performance.now() + 8;
+          }
           // Date-only string
           if (typeof it === "string") {
             const date = String(it || "").trim();
             if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
-            if (!uniqDates.includes(date)) uniqDates.push(date);
+            uniqDates.add(date);
 
             // Create an item using the base times so the admin UI can round-trip
             if (String(startDateTime || "").length >= 16 && String(endDateTime || "").length >= 16) {
@@ -24660,22 +24710,21 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
           if (it && typeof it === "object") {
             const rawStart = String(it.start || "").trim();
             const rawEnd = String(it.end || "").trim();
-            const s = toLocalISOWithOffset(rawStart) || rawStart;
-            const e = toLocalISOWithOffset(rawEnd) || rawEnd;
+            const s = normalizeCustomTime(rawStart);
+            const e = normalizeCustomTime(rawEnd);
             let date = String(it.date || "").trim();
             if (!date && s.length >= 10) date = s.slice(0,10);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
 
-            if (!uniqDates.includes(date)) uniqDates.push(date);
+            uniqDates.add(date);
             if (s && e) items.push({ ...it, date, start: s, end: e });
           }
         }
 
-        uniqDates.sort();
         items.sort((a,b) => String(a.start||"").localeCompare(String(b.start||"")));
 
         recurrenceRule = items.length ? { type: "custom", items } : { type: "custom" };
-        recurrenceDatesJson = JSON.stringify(uniqDates);
+        recurrenceDatesJson = JSON.stringify([...uniqDates].sort());
       }
 
       if (t === "weekly") {
@@ -24748,6 +24797,89 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
     const recurrenceStartDateClean = normYmd(recurrenceStartDate);
     const recurrenceUntilDateClean = hasRec && t !== "none" ? normYmd(recurrenceUntilDate) : null;
 
+    const forceDuplicateSave = String(req.body?.forceDuplicateSave || "") === "1";
+    let duplicateCheckLimited = false;
+    if (!forceDuplicateSave && getUserAllowedCities(sessionUser || { role }).includes(city)) {
+      const duplicateCheck = await findAdminEventDuplicateMatches({
+        city,
+        title,
+        startDateTime,
+        endDateTime,
+        location,
+        organizer,
+        ticketUrl,
+        eventLink: req.body?.eventLink || "",
+        excludeEventId: id ? Number(id) : null,
+        excludePendingId: pendingId ? parseInt(String(pendingId), 10) : null,
+        recurrence: {
+          hasRecurrence: hasRec,
+          recurrenceRule: recurrenceRuleJson,
+          recurrenceDates: recurrenceDatesJson,
+          recurrenceStartDate: recurrenceStartDateClean,
+          recurrenceUntilDate: recurrenceUntilDateClean,
+        },
+        canReviewCandidate: match => match.source === "pending_events"
+          ? hasDeveloperAccessRole(role)
+          : role !== "organizer" || String(match.lifecycleState || "").trim().toLowerCase() !== "archived",
+      });
+      duplicateCheckLimited = !duplicateCheck.complete;
+      const matches = duplicateCheck.matches.slice(0, 8)
+        .map(match => describeAdminDuplicate(match, role, organizerAccessValues));
+      if (matches.length) {
+        res.set("Cache-Control", "private, no-store");
+        if (asynchronousSave) {
+          return res.status(409).json({
+            error: "A similar event already exists. Review the match before saving.",
+            duplicates: matches.map(match => match.title),
+            duplicateDetails: matches,
+            duplicateCheck: { complete: duplicateCheck.complete },
+          });
+        }
+        // Native form replay cannot restore a file input. Keep its existing
+        // upload behavior, while asynchronous retries keep the file in place.
+        if (ordinaryUpload) imageUrl = await persistUploadedImage(req.file, req);
+        return res.status(409).send(buildAdminDuplicateResponse(matches, {
+          ...req.body,
+          id,
+          pendingId,
+          city,
+          title,
+          description,
+          eventDetails,
+          goodToKnow,
+          startDateTime,
+          endDateTime,
+          location,
+          organizer,
+          imageUrl,
+          ticketUrl,
+          ticketLabel: finalTicketLabel,
+          seoTitle: resolveSeoFieldValue(seoTitle, autoSeoFields?.seoTitle),
+          metaDescription: resolveSeoFieldValue(metaDescription, autoSeoFields?.metaDescription),
+          focusKeyphrase: resolveSeoFieldValue(focusKeyphrase, autoSeoFields?.focusKeyphrase),
+          imageAlt: resolveSeoFieldValue(imageAlt, autoSeoFields?.imageAlt),
+          categories: Array.isArray(categories) ? categories : normalizeCategories(categories),
+          featured: featuredFlag ? "1" : "0",
+          eddiesPick: eddiesPickFlag ? "1" : "0",
+          hasRecurrence: hasRec ? "1" : "0",
+          recurrenceType: t,
+          recurrenceInterval,
+          weeklyByDay,
+          monthlyMode,
+          byMonthday,
+          setPos,
+          monthlyByDay,
+          recurrenceStartDate,
+          recurrenceUntilDate,
+          recurrenceDates,
+          multiDayScheduleJson,
+          startDateTimeISO: startDateTime,
+          endDateTimeISO: endDateTime,
+          eventTypeChoice,
+        }, duplicateCheck.complete));
+      }
+    }
+
     // ---- Build fields ----
     const isUpdate = id !== undefined && id !== null && String(id).trim() !== "";
     let pendingSubmissionCreatedAt = null;
@@ -24758,6 +24890,8 @@ router.post("/events", upload.single("imageFile"), async (req, res) => {
       );
       pendingSubmissionCreatedAt = String(pendingSubmission?.createdAt || "").trim() || null;
     }
+
+    if (ordinaryUpload) imageUrl = await persistUploadedImage(req.file, req);
 
     const baseFields = [
       ["city", city],
@@ -24877,6 +25011,7 @@ const recurring = req.query.recurring ? String(req.query.recurring) : "0";
 
 const sp = new URLSearchParams({ edit: String(id), pg, limit, status });
 if (publication) sp.set("changesPublished", "1");
+if (duplicateCheckLimited) sp.set("duplicateCheckLimited", "1");
 preserveEventReportReview(sp, req.body);
 if (ADMIN_SIDEBAR_GROUPS["Plateau Regional"].includes(city)) {
   sp.set("workspace", "Plateau Regional");
@@ -24914,6 +25049,7 @@ const recurring = req.query.recurring ? String(req.query.recurring) : "0";
 
 const sp = new URLSearchParams({ pg, limit, status });
 if (!pendingId) sp.set("eventCreated", "1");
+if (duplicateCheckLimited) sp.set("duplicateCheckLimited", "1");
 if (ADMIN_SIDEBAR_GROUPS["Plateau Regional"].includes(city)) {
   sp.set("workspace", "Plateau Regional");
 } else {
