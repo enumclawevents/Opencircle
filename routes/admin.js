@@ -4017,11 +4017,6 @@ function renderReportingPeriodControl({ range = "30d", start = "", end = "", ana
   return `
     <label for="${prefix}Range">Reporting period</label>
     <div class="dashboard-period-row">
-      <div class="dashboard-custom-range" id="${prefix}CustomRange"${range === "custom" ? "" : " hidden"}>
-        <input class="ctrl" id="${prefix}RangeStart" name="start" type="date" value="${esc(start)}" aria-label="Reporting start date" />
-        <input class="ctrl" id="${prefix}RangeEnd" name="end" type="date" value="${esc(end)}" aria-label="Reporting end date" />
-        <button class="btn" type="${analytics ? "submit" : "button"}" id="${prefix}CustomApply">Apply</button>
-      </div>
       <div class="dashboard-period-actions">
         <select id="${prefix}Range" name="range" class="ctrl">
           ${options.map(([value, label]) => `<option value="${value}"${value === range ? " selected" : ""}>${label}</option>`).join("")}
@@ -4037,6 +4032,11 @@ function renderReportingPeriodControl({ range = "30d", start = "", end = "", ana
             <div class="sub" role="status"></div>
           </div>
         </details>
+      </div>
+      <div class="dashboard-custom-range" id="${prefix}CustomRange"${range === "custom" ? "" : " hidden"}>
+        <input class="ctrl" id="${prefix}RangeStart" name="start" type="date" value="${esc(start)}" aria-label="Reporting start date" />
+        <input class="ctrl" id="${prefix}RangeEnd" name="end" type="date" value="${esc(end)}" aria-label="Reporting end date" />
+        <button class="btn" type="${analytics ? "submit" : "button"}" id="${prefix}CustomApply">Apply</button>
       </div>
     </div>`;
 }
@@ -14604,8 +14604,8 @@ return `
       .dashboard-period-controls{ min-width:min(220px, 100%); max-width:100%; display:grid; grid-template-columns:minmax(0,1fr); gap:5px; }
       .dashboard-period-controls label{ margin:0; font-size:12px; color:var(--muted); font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
       .dashboard-community-scope{ display:grid; gap:5px; }
-      .dashboard-period-row{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:flex-end; }
-      .dashboard-period-actions{ display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; flex:1 1 190px; gap:8px; min-width:0; }
+      .dashboard-period-row{ display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
+      .dashboard-period-actions{ display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; min-width:0; }
       .dashboard-period-actions .ctrl{ min-width:0; margin:0; padding:8px 44px 8px 10px; font-size:14px; }
       .report-share{ position:relative; flex:none; }
       .report-share > summary.btn{ display:grid; place-items:center; width:var(--ctrl-h); height:var(--ctrl-h); padding:0; list-style:none; cursor:pointer; }
@@ -14617,17 +14617,10 @@ return `
       .dashboard-create-event{ white-space:nowrap; }
       .dashboard-custom-range{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; max-width:100%; }
       .dashboard-custom-range[hidden]{ display:none !important; }
-      .dashboard-custom-range .ctrl{ flex:1 1 auto; width:auto; min-width:0; max-width:100%; margin:0; padding:8px; font-size:12px; }
-      @media (max-width:1100px){
-        .dashboard-period-row{ justify-content:flex-start; }
-        .dashboard-custom-range{ width:100%; }
-        .dashboard-period-actions{ flex-basis:100%; }
-      }
+      .dashboard-custom-range .ctrl{ flex:1 1 140px; width:auto; min-width:0; max-width:100%; margin:0; padding:8px; font-size:12px; }
       @media (max-width:700px){
-        .dashboard-period-row{ width:100%; flex-direction:column; align-items:stretch; justify-content:flex-start; }
-        .dashboard-custom-range{ width:100%; display:grid; grid-template-columns:minmax(0,1fr); }
+        .dashboard-custom-range{ display:grid; grid-template-columns:minmax(0,1fr); }
         .dashboard-custom-range .ctrl, .dashboard-custom-range .btn{ width:100%; }
-        .dashboard-period-actions{ flex:none; width:100%; }
       }
 
       .dashboard-kpi-grid{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:var(--gap); }
